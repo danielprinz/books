@@ -1,6 +1,7 @@
 package com.danielprinz.udemy.books.jdbc;
 
 import com.danielprinz.udemy.books.Book;
+import com.danielprinz.udemy.books.BookRequestSupport;
 import io.netty.handler.codec.http.HttpHeaderValues;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.vertx.core.Future;
@@ -25,19 +26,48 @@ public class JDBCMainVerticle extends VerticleBase {
     LOG.debug("starting...");
 
     final JsonObject config = config();
+    final boolean seedTestData = shouldSeedTestData(config);
 
-    final FluentConfiguration flywayConfig = Flyway.configure()
-      .dataSource(config.getString("url"),
-        config.getString("user"),
-        config.getString("password"));
+    return vertx.executeBlocking(() -> {
+      final FluentConfiguration flywayConfig = Flyway.configure()
+        .dataSource(config.getString("url"),
+          config.getString("user"),
+          config.getString("password"));
 
-    // Add some test data - later on we can make this configurable
-    LOG.info("Running Flyway and add some test data...");
-    flywayConfig.locations("db/migration", "db/test_data");
+      if (seedTestData) {
+        LOG.info("Running Flyway with test data seeding enabled...");
+        flywayConfig.locations("db/migration", "db/test_data");
+      } else {
+        LOG.info("Running Flyway schema migrations only...");
+        flywayConfig.locations("db/migration");
+      }
 
-    flywayConfig.load().migrate();
-    LOG.info("Flyway migration completed. Starting HTTP server...");
+      flywayConfig.load().migrate();
+      LOG.info("Flyway migration completed. Starting HTTP server...");
+      return null;
+    }).compose(ignored -> startHttpServer(config));
+  }
 
+  static boolean shouldSeedTestData(final JsonObject config) {
+    if (config == null) {
+      return false;
+    }
+    final Object envValue = config.getValue("SEED_TEST_DATA");
+    if (envValue != null) {
+      return parseBoolean(envValue);
+    }
+    final JsonObject flyway = config.getJsonObject("flyway");
+    if (flyway != null && flyway.containsKey("seedTestData")) {
+      return parseBoolean(flyway.getValue("seedTestData"));
+    }
+    return false;
+  }
+
+  private static boolean parseBoolean(final Object value) {
+    return value instanceof Boolean b ? b : Boolean.parseBoolean(String.valueOf(value));
+  }
+
+  private Future<?> startHttpServer(final JsonObject config) {
     //Initialize Database Connection
     bookRepository = new JDBCBookRepository(vertx, config);
 
@@ -54,10 +84,10 @@ public class JDBCMainVerticle extends VerticleBase {
     createBook(books);
     //PUT /books/:isbn
     updateBook(books);
-    //DELETE /books/:isbn -> delete one book from in memory store
+    //DELETE /books/:isbn
     deleteBook(books);
 
-    registerErrorHandler(books);
+    BookRequestSupport.registerErrorHandler(books);
 
     return vertx.createHttpServer().requestHandler(books).listen(8888)
       .onSuccess(http -> LOG.info("HTTP server started on port 8888"));
@@ -68,19 +98,12 @@ public class JDBCMainVerticle extends VerticleBase {
       final String isbn = req.pathParam("isbn");
       bookRepository.delete(isbn).onComplete(ar -> {
         if (ar.failed()) {
-          //Forward error
           req.fail(ar.cause());
           return;
         }
-        // Return response
         if (ar.result() == null) {
-          //Book not found
-          req.response()
-            .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-            .setStatusCode(HttpResponseStatus.NOT_FOUND.code())
-            .end(new JsonObject().put("error", "Book not found!").encode());
+          BookRequestSupport.sendProblem(req, HttpResponseStatus.NOT_FOUND, "Book not found!");
         } else {
-          //Deleted a book
           req.response()
             .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
             .end(new JsonObject().put("isbn", ar.result()).encode());
@@ -98,10 +121,7 @@ public class JDBCMainVerticle extends VerticleBase {
           return;
         }
         if (ar.result() == null) {
-          req.response()
-            .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-            .setStatusCode(HttpResponseStatus.NOT_FOUND.code())
-            .end(new JsonObject().put("error", "Book not found!").encode());
+          BookRequestSupport.sendProblem(req, HttpResponseStatus.NOT_FOUND, "Book not found!");
         } else {
           req.response()
             .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
@@ -111,37 +131,18 @@ public class JDBCMainVerticle extends VerticleBase {
     });
   }
 
-  private void registerErrorHandler(final Router books) {
-    books.errorHandler(500, event -> {
-      LOG.error("Failed: ", event.failure());
-      if (event.failure() instanceof IllegalArgumentException) {
-        event.response()
-          .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-          .setStatusCode(HttpResponseStatus.BAD_REQUEST.code())
-          .end(new JsonObject().put("error", event.failure().getMessage()).encode());
-        return;
-      }
-      event.response()
-        .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-        .setStatusCode(HttpResponseStatus.INTERNAL_SERVER_ERROR.code())
-        .end(new JsonObject().put("error", event.failure().getMessage()).encode());
-    });
-  }
-
   private void updateBook(final Router books) {
     books.put("/books/:isbn").handler(req -> {
       final String isbn = req.pathParam("isbn");
-      final JsonObject requestBody = req.body().asJsonObject();
-      bookRepository.update(isbn, requestBody.mapTo(Book.class)).onComplete(ar -> {
+      final JsonObject requestBody = BookRequestSupport.parseJsonBody(req);
+      final Book book = BookRequestSupport.validateAndMapBook(requestBody);
+      bookRepository.update(isbn, book).onComplete(ar -> {
         if (ar.failed()) {
           req.fail(ar.cause());
           return;
         }
         if (ar.result() == null) {
-          req.response()
-            .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-            .setStatusCode(HttpResponseStatus.NOT_FOUND.code())
-            .end(new JsonObject().put("error", "Book not found!").encode());
+          BookRequestSupport.sendProblem(req, HttpResponseStatus.NOT_FOUND, "Book not found!");
         } else {
           req.response()
             .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
@@ -153,17 +154,14 @@ public class JDBCMainVerticle extends VerticleBase {
 
   private void createBook(final Router books) {
     books.post("/books").handler(req -> {
-      // Read body
-      final JsonObject requestBody = req.body().asJsonObject();
-      System.out.println("Request Body: " + requestBody);
-      // Store
-      bookRepository.add(requestBody.mapTo(Book.class)).onComplete(ar -> {
+      final JsonObject requestBody = BookRequestSupport.parseJsonBody(req);
+      final Book book = BookRequestSupport.validateAndMapBook(requestBody);
+      LOG.debug("Creating book: {}", requestBody);
+      bookRepository.add(book).onComplete(ar -> {
         if (ar.failed()) {
-          //Forward error
           req.fail(ar.cause());
           return;
         }
-        // Return response
         req.response()
           .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
           .setStatusCode(HttpResponseStatus.CREATED.code())

@@ -24,25 +24,31 @@ public class InMemoryBookStore {
   }
 
   public void add(final Book entry) {
-    books.put(entry.getIsbn(), entry);
+    if (books.putIfAbsent(entry.getIsbn(), entry) != null) {
+      throw new BookRequestSupport.ConflictException(
+        "Book with ISBN " + entry.getIsbn() + " already exists!");
+    }
   }
 
   public Book update(final String isbn, final Book entry) {
-    Long key = Long.parseLong(isbn);
+    final long key = BookRequestSupport.parseIsbn(isbn);
     if (key != entry.getIsbn()) {
       throw new IllegalArgumentException("ISBN does not match!");
+    }
+    if (!books.containsKey(key)) {
+      return null;
     }
     books.put(key, entry);
     return entry;
   }
 
   public Book get(final String isbn) {
-    Long key = Long.parseLong(isbn);
+    final long key = BookRequestSupport.parseIsbn(isbn);
     return books.get(key);
   }
 
   public Book delete(final String isbn) {
-    Long key = Long.parseLong(isbn);
+    final long key = BookRequestSupport.parseIsbn(isbn);
     return books.remove(key);
   }
 }

@@ -39,9 +39,8 @@ stores. `MainVerticle.main` is the **single entrypoint** and picks which one to 
 **Flyway layout is split intentionally:**
 
 - `src/main/resources/db/migration/` — schema migrations.
-- `src/main/resources/db/test_data/` — seed data migrations. Currently `JDBCMainVerticle` always passes both
-  `db/migration` and `db/test_data` to Flyway on startup (the earlier `dev_mode` flag was simplified/removed; making
-  seed data configurable is a tracked improvement item).
+- `src/main/resources/db/test_data/` — seed data migrations, disabled by default and gated behind `SEED_TEST_DATA=true`
+  or `flyway.seedTestData: true` (enabled in `JDBCMainVerticleTest`).
 
 **Tests use Testcontainers** (`postgres:17.9-alpine`) and run Flyway against the container before deploying the verticle
 with a config pointing at the container's JDBC URL. There is no external DB requirement for `mvn test`, only Docker.
