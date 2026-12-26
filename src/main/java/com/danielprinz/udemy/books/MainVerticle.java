@@ -41,7 +41,7 @@ public class MainVerticle extends VerticleBase {
     //DELETE /books/:isbn -> delete one book from in memory store
     deleteBook(books);
 
-    registerErrorHandler(books);
+    BookRequestSupport.registerErrorHandler(books);
 
     return vertx.createHttpServer().requestHandler(books).listen(8888)
       .onSuccess(http -> LOG.info("HTTP server started on port 8888"));
@@ -52,13 +52,8 @@ public class MainVerticle extends VerticleBase {
       final String isbn = req.pathParam("isbn");
       final Book deletedBook = store.delete(isbn);
       if (null == deletedBook) {
-        //Book not found
-        req.response()
-          .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-          .setStatusCode(HttpResponseStatus.NOT_FOUND.code())
-          .end(new JsonObject().put("error", "Book not found!").encode());
+        BookRequestSupport.sendProblem(req, HttpResponseStatus.NOT_FOUND, "Book not found!");
       } else {
-        //Deleted a book
         req.response()
           .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
           .end(JsonObject.mapFrom(deletedBook).encode());
@@ -69,49 +64,38 @@ public class MainVerticle extends VerticleBase {
   private void getBookByISBN(final Router books) {
     books.get("/books/:isbn").handler(req -> {
       final String isbn = req.pathParam("isbn");
-      req.response()
-        .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-        .end(JsonObject.mapFrom(store.get(isbn)).encode());
-    });
-  }
-
-  private void registerErrorHandler(final Router books) {
-    books.errorHandler(500, event -> {
-      LOG.error("Failed: ", event.failure());
-      if (event.failure() instanceof IllegalArgumentException) {
-        event.response()
+      final Book book = store.get(isbn);
+      if (null == book) {
+        BookRequestSupport.sendProblem(req, HttpResponseStatus.NOT_FOUND, "Book not found!");
+      } else {
+        req.response()
           .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-          .setStatusCode(HttpResponseStatus.BAD_REQUEST.code())
-          .end(new JsonObject().put("error", event.failure().getMessage()).encode());
-        return;
+          .end(JsonObject.mapFrom(book).encode());
       }
-      event.response()
-        .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-        .setStatusCode(HttpResponseStatus.INTERNAL_SERVER_ERROR.code())
-        .end(new JsonObject().put("error", event.failure().getMessage()).encode());
     });
   }
 
   private void updateBook(final Router books) {
     books.put("/books/:isbn").handler(req -> {
       final String isbn = req.pathParam("isbn");
-      final JsonObject requestBody = req.body().asJsonObject();
-      final Book updatedBook = store.update(isbn, requestBody.mapTo(Book.class));
-      //Return response
-      req.response()
-        .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
-        .end(JsonObject.mapFrom(updatedBook).encode());
+      final JsonObject requestBody = BookRequestSupport.parseJsonBody(req);
+      final Book updatedBook = store.update(isbn, BookRequestSupport.validateAndMapBook(requestBody));
+      if (null == updatedBook) {
+        BookRequestSupport.sendProblem(req, HttpResponseStatus.NOT_FOUND, "Book not found!");
+      } else {
+        req.response()
+          .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
+          .end(JsonObject.mapFrom(updatedBook).encode());
+      }
     });
   }
 
   private void createBook(final Router books) {
     books.post("/books").handler(req -> {
-      // Read body
-      final JsonObject requestBody = req.body().asJsonObject();
-      System.out.println("Request Body: " + requestBody);
-      // Store
-      store.add(requestBody.mapTo(Book.class));
-      // Return response
+      final JsonObject requestBody = BookRequestSupport.parseJsonBody(req);
+      final Book book = BookRequestSupport.validateAndMapBook(requestBody);
+      LOG.debug("Creating book: {}", requestBody);
+      store.add(book);
       req.response()
         .putHeader(HttpHeaders.CONTENT_TYPE, HttpHeaderValues.APPLICATION_JSON)
         .setStatusCode(HttpResponseStatus.CREATED.code())
@@ -134,7 +118,11 @@ public class MainVerticle extends VerticleBase {
     if (Boolean.parseBoolean(System.getenv("JDBC"))) {
       deployJDBCMainVerticle(vertx);
     } else {
-      vertx.deployVerticle(new MainVerticle());
+      vertx.deployVerticle(new MainVerticle())
+        .onFailure(err -> {
+          LOG.error("Failed to deploy MainVerticle", err);
+          System.exit(1);
+        });
     }
   }
 
@@ -156,11 +144,16 @@ public class MainVerticle extends VerticleBase {
     retriever.getConfig().onComplete(ar -> {
       if (ar.failed()) {
         LOG.error("Failed to load configuration", ar.cause());
+        System.exit(1);
         return;
       }
       final JsonObject config = ar.result();
       vertx.deployVerticle(new JDBCMainVerticle(),
-        new DeploymentOptions().setConfig(config));
+          new DeploymentOptions().setConfig(config))
+        .onFailure(err -> {
+          LOG.error("Failed to deploy JDBCMainVerticle", err);
+          System.exit(1);
+        });
     });
   }
 }

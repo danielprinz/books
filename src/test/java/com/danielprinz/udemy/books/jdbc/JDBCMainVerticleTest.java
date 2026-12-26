@@ -1,10 +1,14 @@
 package com.danielprinz.udemy.books.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.danielprinz.udemy.books.BookRequestSupport;
 import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Vertx;
+import io.vertx.core.buffer.Buffer;
 import io.vertx.core.json.JsonArray;
 import io.vertx.core.json.JsonObject;
 import io.vertx.ext.web.client.WebClient;
@@ -46,7 +50,8 @@ public class JDBCMainVerticleTest {
     JsonObject config = new JsonObject()
       .put("url", container.getJdbcUrl())
       .put("user", container.getUsername())
-      .put("password", container.getPassword());
+      .put("password", container.getPassword())
+      .put("flyway", new JsonObject().put("seedTestData", true));
 
     DeploymentOptions options = new DeploymentOptions().setConfig(config);
     vertx.deployVerticle(new JDBCMainVerticle(), options)
@@ -160,6 +165,109 @@ public class JDBCMainVerticleTest {
       .sendJsonObject(payload).onComplete(testContext.succeeding(response -> testContext.verify(() -> {
         assertEquals(404, response.statusCode());
         assertEquals("Book not found!", response.body().getString("error"));
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void testShouldSeedTestDataConfiguration() {
+    assertFalse(JDBCMainVerticle.shouldSeedTestData(null));
+    assertFalse(JDBCMainVerticle.shouldSeedTestData(new JsonObject()));
+    assertFalse(JDBCMainVerticle.shouldSeedTestData(
+      new JsonObject().put("flyway", new JsonObject().put("seedTestData", false))));
+    assertTrue(JDBCMainVerticle.shouldSeedTestData(
+      new JsonObject().put("flyway", new JsonObject().put("seedTestData", true))));
+    assertTrue(JDBCMainVerticle.shouldSeedTestData(
+      new JsonObject().put("SEED_TEST_DATA", "true")));
+    assertFalse(JDBCMainVerticle.shouldSeedTestData(
+      new JsonObject()
+        .put("SEED_TEST_DATA", "false")
+        .put("flyway", new JsonObject().put("seedTestData", true))));
+  }
+
+  @Test
+  void testCreateBookDuplicateIsbn(Vertx vertx, VertxTestContext testContext) {
+    WebClient client = WebClient.create(vertx);
+    JsonObject duplicate = new JsonObject()
+      .put("isbn", 9780134685991L)
+      .put("title", "Effective Java Duplicate");
+
+    client.post(8888, "localhost", "/books")
+      .as(BodyCodec.jsonObject())
+      .sendJsonObject(duplicate).onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+        assertEquals(409, response.statusCode());
+        assertEquals(BookRequestSupport.PROBLEM_JSON, response.getHeader("Content-Type"));
+        assertEquals(409, response.body().getInteger("status"));
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void testCreateBookMalformedJson(Vertx vertx, VertxTestContext testContext) {
+    WebClient client = WebClient.create(vertx);
+
+    client.post(8888, "localhost", "/books")
+      .putHeader("Content-Type", "application/json")
+      .as(BodyCodec.jsonObject())
+      .sendBuffer(Buffer.buffer("{not-json"))
+      .onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+        assertEquals(400, response.statusCode());
+        assertEquals(BookRequestSupport.PROBLEM_JSON, response.getHeader("Content-Type"));
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void testCreateBookBlankTitle(Vertx vertx, VertxTestContext testContext) {
+    WebClient client = WebClient.create(vertx);
+    JsonObject invalid = new JsonObject().put("isbn", 777777L).put("title", "  ");
+
+    client.post(8888, "localhost", "/books")
+      .as(BodyCodec.jsonObject())
+      .sendJsonObject(invalid).onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+        assertEquals(400, response.statusCode());
+        assertEquals(BookRequestSupport.PROBLEM_JSON, response.getHeader("Content-Type"));
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void testCreateBookTitleTooLong(Vertx vertx, VertxTestContext testContext) {
+    WebClient client = WebClient.create(vertx);
+    JsonObject invalid = new JsonObject().put("isbn", 777778L).put("title", "x".repeat(101));
+
+    client.post(8888, "localhost", "/books")
+      .as(BodyCodec.jsonObject())
+      .sendJsonObject(invalid).onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+        assertEquals(400, response.statusCode());
+        assertEquals(BookRequestSupport.PROBLEM_JSON, response.getHeader("Content-Type"));
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void testCreateBookInvalidIsbn(Vertx vertx, VertxTestContext testContext) {
+    WebClient client = WebClient.create(vertx);
+    JsonObject invalid = new JsonObject().put("isbn", -1L).put("title", "Valid Title");
+
+    client.post(8888, "localhost", "/books")
+      .as(BodyCodec.jsonObject())
+      .sendJsonObject(invalid).onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+        assertEquals(400, response.statusCode());
+        assertEquals(BookRequestSupport.PROBLEM_JSON, response.getHeader("Content-Type"));
+        testContext.completeNow();
+      })));
+  }
+
+  @Test
+  void testGetBookByIsbnInvalid(Vertx vertx, VertxTestContext testContext) {
+    WebClient client = WebClient.create(vertx);
+
+    client.get(8888, "localhost", "/books/abc")
+      .as(BodyCodec.jsonObject())
+      .send().onComplete(testContext.succeeding(response -> testContext.verify(() -> {
+        assertEquals(400, response.statusCode());
+        assertEquals(BookRequestSupport.PROBLEM_JSON, response.getHeader("Content-Type"));
         testContext.completeNow();
       })));
   }
